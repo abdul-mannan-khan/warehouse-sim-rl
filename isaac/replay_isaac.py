@@ -90,18 +90,21 @@ SHIFT = T["minutes"]
 # Racks run along +y between y = 8.8 and 24.9; aisle centre lines sit between rack rows.
 AISLE_X = [-22.85, -17.9, -12.95, -8.0, -3.0, 1.95]
 ZONE_AISLE = [AISLE_X[3], AISLE_X[2], AISLE_X[1], AISLE_X[0]]      # the four clear aisles; zone 1 nearest
-ZONE_PICK_Y = [12.5, 15.5, 18.5, 21.5]
+ZONE_PICK_Y = [14.8, 14.9, 18.9, 22.9]  # centre of a 4 m rack bay, clear of the rack uprights (probe)
 PICKBOTS = args.pickers == "robots"
 # out lane on the +x side of an aisle, return lane on the -x side; robots that pick for themselves drive close to
 # the racks so their arms reach the shelf
-LANE = 1.30 if PICKBOTS else 0.85
+LANE = 1.22 if PICKBOTS else 0.85     # 1.22 keeps the elbows off the shelf beams (clearance check)
 RACK_FACE = 1.925                 # pick face of the rack on the +x side of each aisle (from the scene bounds)
 SHELF_Z = 1.30                    # first shelf level above the floor pallets
 PICKER_DX = 1.50                  # picker stands between the robot stop and the rack face
 CROSS_OUT, CROSS_BACK = 5.4, 6.8  # two-lane cross aisle in front of the racks
+# one-way lanes, so robots never meet head-on: out westbound 5.4, out eastbound 4.0, back eastbound 6.8,
+# back westbound 2.6
+OUT_E, BACK_W = 4.0, 2.6
 DOCK_Y = -3.5
-DOCK_X = [-14.5 + 1.9 * r for r in range(T["n_robots"])]
-QUEUE_GAP = 1.6
+DOCK_X = [-14.5 + (2.6 if PICKBOTS else 1.9) * r for r in range(T["n_robots"])]   # room to turn
+QUEUE_GAP = 2.0 if PICKBOTS else 1.6   # robot 1.43 m + folded rear elbow 0.26 m, plus a gap
 # robot asset forward axis vs +x. The iw.hub drives along its own x axis; the human-picker replay keeps its
 # original -90 so its videos stay reproducible.
 YAW_OFF = float(os.environ.get("YAW_OFF", 0.0 if PICKBOTS else -90.0))
@@ -112,15 +115,17 @@ ROBOT_PICK_Y = [y + PICK_SHIFT for y in ZONE_PICK_Y]
 def path_out(o):
     r, z = o["robot"], o["zone"]
     x_in = ZONE_AISLE[z] + LANE
-    return [(DOCK_X[r], DOCK_Y), (DOCK_X[r], CROSS_OUT), (x_in, CROSS_OUT), (x_in, ROBOT_PICK_Y[z])]
+    ly = CROSS_OUT if (not PICKBOTS or x_in < DOCK_X[r]) else OUT_E
+    return [(DOCK_X[r], DOCK_Y), (DOCK_X[r], ly), (x_in, ly), (x_in, ROBOT_PICK_Y[z])]
 
 
 def path_back(o):
     r, z = o["robot"], o["zone"]
     x_in, x_back = ZONE_AISLE[z] + LANE, ZONE_AISLE[z] - LANE
     py = ROBOT_PICK_Y[z]
-    return [(x_in, py), (x_in - 0.2, py + 0.9), (x_back, py + 0.9), (x_back, CROSS_BACK),
-            (DOCK_X[r] + 0.6, CROSS_BACK), (DOCK_X[r] + 0.6, DOCK_Y + 0.8), (DOCK_X[r], DOCK_Y)]
+    ly = CROSS_BACK if (not PICKBOTS or DOCK_X[r] + 0.6 > x_back) else BACK_W
+    return [(x_in, py), (x_in - 0.2, py + 0.9), (x_back, py + 0.9), (x_back, ly),
+            (DOCK_X[r] + 0.6, ly), (DOCK_X[r] + 0.6, DOCK_Y + 0.8), (DOCK_X[r], DOCK_Y)]
 
 
 class Poly:
@@ -153,23 +158,47 @@ for o in ORDERS:
     if o["dispatched"] is None:
         continue
     o["P_out"], o["P_back"] = Poly(path_out(o)), Poly(path_back(o))
+D_CLEAR = 3.2 if PICKBOTS else 0.0   # a robot moves up only once the one leaving has driven this far
+
+
+def _t_clear(q):
+    """When the robot leaving the pick stop has driven D_CLEAR along its way back (it has turned across the aisle)."""
+    if q["pick_end"] is None:
+        return None
+    if D_CLEAR <= 0 or "P_back" not in q:
+        return q["pick_end"]
+    back = q["back"] if q["back"] is not None else q["pick_end"] + (q["at_zone"] - q["dispatched"])
+    lo, hi = 0.0, 1.0
+    for _ in range(40):
+        m = (lo + hi) / 2
+        lo, hi = (m, hi) if ease(m) * q["P_back"].L < D_CLEAR else (lo, m)
+    return q["pick_end"] + hi * (back - q["pick_end"])
+
+
+for o in ORDERS:
+    o["t_clear"] = _t_clear(o) if o.get("at_zone") is not None else None
 for o in ORDERS:
     if o.get("at_zone") is None:
         continue
     o["ahead"] = [q for q in ORDERS if q is not o and q["zone"] == o["zone"] and q.get("at_zone") is not None
-                  and q["at_zone"] < o["at_zone"] and (q["pick_end"] is None or q["pick_end"] > o["at_zone"])]
+                  and q["at_zone"] < o["at_zone"] and (q["t_clear"] is None or q["t_clear"] > o["at_zone"])]
     o["slot0"] = len(o["ahead"])
 
 
 def slot(o, t):
-    """Queue position (0 = at the picker), easing forward as robots ahead leave."""
+    """Queue position (0 = at the picker), easing forward once each robot ahead has cleared the stop."""
     s = 0.0
     for q in o["ahead"]:
-        s += 1.0 if q["pick_end"] is None or t < q["pick_end"] else max(0.0, 1.0 - (t - q["pick_end"]) / 0.12)
+        tc = q["t_clear"]
+        s += 1.0 if tc is None or t < tc else max(0.0, 1.0 - (t - tc) / 0.12)
     return s
 
 
-def state_at(t):
+_PATHS = {}                                   # robot -> (kind, path, s) from the last _state_raw call
+
+
+def _state_raw(t):
+    _PATHS.clear()
     waiting = [[] for _ in range(NZ)]
     robots = {}
     picking = [None] * NZ
@@ -200,13 +229,17 @@ def state_at(t):
                 h0, h1 = -math.pi / 2, math.pi / 2
                 k = ease(f / turn)
                 heading = h0 + (h1 - h0) * k
+                _PATHS[o["robot"]] = ("in", P, heading - h1)       # turning on the spot: s in [-pi, 0]
             else:
-                pos, heading = P.pose(end * ease((f - turn) / (1 - turn)))
+                s_ = end * ease((f - turn) / (1 - turn))
+                pos, heading = P.pose(s_)
+                _PATHS[o["robot"]] = ("in", P, s_)
             phase = "out"
         elif o["pick_end"] is None or t < o["pick_end"]:
             k = slot(o, t)
             pos = np.array([ZONE_AISLE[z] + LANE, ROBOT_PICK_Y[z] - QUEUE_GAP * k])
             heading = math.pi / 2
+            _PATHS[o["robot"]] = ("in", o["P_out"], o["P_out"].L - QUEUE_GAP * k)
             phase = "pick" if (o["pick_start"] is not None and t >= o["pick_start"] and k < 0.05) else "queue"
             if phase == "pick":
                 picking[z] = o
@@ -214,6 +247,7 @@ def state_at(t):
             back = o["back"] if o["back"] is not None else o["pick_end"] + (o["at_zone"] - o["dispatched"])
             f = (t - o["pick_end"]) / max(back - o["pick_end"], 1e-9)
             pos, heading = o["P_back"].pose(o["P_back"].L * ease(f))
+            _PATHS[o["robot"]] = ("back", o["P_back"], o["P_back"].L * ease(f))
             phase = "back"
         robots[o["robot"]] = (pos, heading, phase, o["rush"], z, o)
     packing = sum(1 for o in ORDERS if o["back"] is not None and o["back"] <= t
@@ -273,6 +307,205 @@ for i, (name, sec, a, b, _) in enumerate(SHOTS):
         PLAN.append((i, a + (b - a) * f, f))
 PLAN = PLAN[:N]
 print("shots:", [(s[0], s[1], round(s[2], 1), round(s[3], 1)) for s in SHOTS], "frames", len(PLAN), flush=True)
+
+
+# ------------------------------------------------------------------ traffic guard
+# The event trace knows when each robot leaves and arrives, not where the others are on the way. Walking every shot
+# frame by frame, each robot advances along its route (dock -> queue -> pick stop, and back) only as far as it can
+# without coming within GUARD_GAP of another robot's base or folded arms; robots that are further along go first,
+# a held robot waits and then catches up at a capped speed. A pick is shown only once the robot is at its stop.
+GUARD_GAP = 0.25
+AISLE_MAX = 3            # robots let out towards one pick aisle at a time (the rest wait at their docks)
+GUARD_FLOOR = 0.10       # never closer than this, even when easing out of a tight spot
+GUARD_LOOK = 1.6         # m of route ahead that must be free before a robot moves on
+GUARD_PATIENCE = 40      # steps a robot waits on the look-ahead before only the contact gap counts
+GUARD = {}
+if PICKBOTS:
+    _d = pickm.park()
+    _Ts = pickm.torso_pose(_d["psi"], _d["h"])
+    _pts = []
+    for _side in (1, -1):
+        _F = armk.fk(_d["q"][_side])
+        _Mt = _Ts @ pickm.MOUNT[_side]
+        _ch = [(_Mt @ _F[k])[:3, 3] for k in ("base_link", "shoulder_link", "upper_arm_link", "forearm_link",
+                                              "wrist_1_link", "wrist_2_link", "wrist_3_link", "gripper", "tcp")]
+        for _a, _b in zip(_ch[:-1], _ch[1:]):
+            for _w in np.linspace(0.0, 1.0, 5):
+                _pts.append((_a + (_b - _a) * _w)[:2])
+    for _x in np.linspace(-1.03, 0.40, 9):                 # iw.hub base footprint (robot frame, from the asset)
+        for _y in np.linspace(-0.33, 0.33, 4):
+            _pts.append(np.array([_x, _y]))
+    SHAPE = np.array(_pts)
+
+    def _shape(pos, h):
+        a = h + math.radians(YAW_OFF)
+        c, s_ = math.cos(a), math.sin(a)
+        return SHAPE @ np.array([[c, s_], [-s_, c]]) + np.asarray(pos[:2], float)
+
+    def _gap(A, pa, others):
+        g = 9.0
+        for B, pb in others:
+            if math.hypot(pa[0] - pb[0], pa[1] - pb[1]) > 3.4:
+                continue
+            g = min(g, float(np.min(np.linalg.norm(A[:, None, :] - B[None, :, :], axis=2))))
+        return g
+
+    def _route_speed(o, kind):
+        if kind == "back":
+            back = o["back"] if o["back"] is not None else o["pick_end"] + (o["at_zone"] - o["dispatched"])
+            return o["P_back"].L / max(back - o["pick_end"], 1e-6)
+        return o["P_out"].L / max((o["at_zone"] or o["dispatched"] + 1.0) - o["dispatched"], 1e-6)
+
+    _held_frames = 0
+    _worst = 9.0
+    _H1 = math.pi / 2
+
+    def _rpose(P, s_):
+        if s_ < 0.0:                                         # still turning on the spot at the dock
+            return np.asarray(P.pose(0.0)[0]), _H1 + s_
+        p_, h_ = P.pose(s_)
+        return np.asarray(p_), h_
+
+    _SEQ = []                                   # (shot, sim time, record?) with a warm-up run-in before every shot
+    for _f, (_si, _t, _u) in enumerate(PLAN):
+        if _f == 0 or PLAN[_f - 1][0] != _si:
+            _dt = (PLAN[_f + 1][1] - _t) if _f + 1 < len(PLAN) else 0.1
+            _w = max(60, int(math.ceil(6.0 / max(_dt, 1e-6)))) if _dt < 0.2 else 60
+            _w = min(_w, 400)
+            for _k in range(_w, 0, -1):
+                if _t - _k * _dt > 0:
+                    _SEQ.append((_si, _t - _k * _dt, False))
+        _SEQ.append((_si, _t, True))
+    act, prev_si, t_prev = {}, None, None
+    for _si, _t, _rec in _SEQ:
+        if _si != prev_si:
+            act, prev_si, t_prev = {}, _si, None
+        st = _state_raw(_t)
+        paths = dict(_PATHS)
+        dt = 0.0 if t_prev is None else _t - t_prev
+        t_prev = _t
+        movers, fixed, out = [], [], {}
+        for r in range(T["n_robots"]):
+            raw = st["robots"].get(r)
+            pk = paths.get(r)
+            a = act.get(r)
+            busy_prev = a is not None and a.get("P") is not None and a["s"] < a["P"].L - 1e-3
+            if raw is not None and pk is not None:
+                o = raw[5]
+                key = (id(o), pk[0])
+                if a is not None and a["key"] != key and busy_prev:
+                    a["end"] = a["P"].L
+                    movers.append((r, a["P"].L, a))                       # finish the previous leg first
+                    continue
+                if a is None or a["key"] != key:
+                    s_start = pk[2]
+                    if a is not None and pk[0] == "back":
+                        s_start = 0.0
+                    if a is not None and pk[0] == "in":
+                        s_start = -math.pi
+                    a = act[r] = dict(key=key, kind=pk[0], P=pk[1], s=s_start, o=o, raw=raw, end=pk[2],
+                                      v=_route_speed(o, pk[0]), h=None)
+                a["end"] = max(a["end"], pk[2])
+                a["raw"] = raw
+                movers.append((r, pk[2], a))
+            elif a is not None and busy_prev:
+                a["end"] = a["P"].L
+                movers.append((r, a["P"].L, a))
+            else:
+                pos, h = ((DOCK_X[r], DOCK_Y), -math.pi / 2) if raw is None else (raw[0], raw[1])
+                if a is not None and raw is None:
+                    act.pop(r, None)
+                if raw is None:
+                    act[r] = dict(key=None, kind="dock", P=None, s=0.0, end=0.0, o=None, raw=None, v=1.0,
+                                  h=None, pos=pos, hd=h)
+                fixed.append((r, pos, h))
+        placed = [(_shape(p, h), p) for _, p, h in fixed]
+        prev = {}
+        for r, _, a in movers:
+            if a.get("P") is not None:
+                p, h = _rpose(a["P"], a["s"])
+                prev[r] = (_shape(p, h), p)
+        movers.sort(key=lambda m: (m[2]["kind"] != "back", -(m[2]["s"])))
+        occ = {}                                    # zone -> robot holding its pick stop (there, or not yet clear)
+        for r, _, a in movers:
+            z_ = a["o"]["zone"]
+            if (a["kind"] == "back" and a["s"] < D_CLEAR) or (a["kind"] == "in" and a["s"] >= a["P"].L - 0.05):
+                occ.setdefault(z_, r)
+        committed = {}                              # zone -> robots that have left their dock for it, or are at it
+        for r, _, a in movers:
+            z_ = a["o"]["zone"]
+            if (a["kind"] == "in" and a["s"] > -math.pi + 1e-6) or (a["kind"] == "back" and a["s"] < D_CLEAR):
+                committed[z_] = committed.get(z_, 0) + 1
+        done_r = set()
+        for r, s_des, a in movers:
+            s0 = a["s"]
+            if a["kind"] == "in" and s0 <= -math.pi + 1e-6:     # still parked: leave only if the aisle has room
+                z_ = a["o"]["zone"]
+                if committed.get(z_, 0) >= AISLE_MAX:
+                    s_des = s0
+                else:
+                    committed[z_] = committed.get(z_, 0) + 1
+            if a["kind"] == "in" and occ.get(a["o"]["zone"], r) != r:
+                s_des = min(s_des, a["P"].L - QUEUE_GAP)
+            step = 2.6 * a["v"] * dt if dt > 0 else 1e9
+            cand = min(s_des, s0 + step) if s_des >= s0 else s0
+            others = placed + [v for k, v in prev.items() if k != r and k not in done_r]
+            # look ahead along the route (up to where this leg stops), so a robot waits short of a junction or a
+            # corner another robot is using instead of nosing in; after a long wait only the contact gap counts
+            look_end = a["P"].L if a["kind"] == "back" else a["end"]
+            la = GUARD_LOOK if a.get("held", 0) < GUARD_PATIENCE else 0.0
+            best = None
+            _p0, _h0 = _rpose(a["P"], s0)
+            g_cur = _gap(_shape(_p0, _h0), _p0, others)
+            for fr in (1.0, 0.75, 0.5, 0.25, 0.0):
+                s_try = s0 + (cand - s0) * fr
+                p, h = _rpose(a["P"], s_try)
+                A = _shape(p, h)
+                g = _gap(A, p, others)
+                ok = g >= GUARD_GAP or (g >= GUARD_FLOOR and (g >= g_cur - 1e-3 or a.get("held", 0) >= GUARD_PATIENCE))
+                if ok and fr > 0.0 and la > 0.0:
+                    s_end = min(look_end, s_try + la)
+                    for sx in np.arange(s_try + 0.3, s_end + 1e-6, 0.3):
+                        p2, h2 = _rpose(a["P"], sx)
+                        if _gap(_shape(p2, h2), p2, others) < min(GUARD_GAP, g_cur):
+                            ok = False
+                            break
+                if ok or fr == 0.0:
+                    best = (s_try, p, h, A, g)
+                    break
+            s_new, p, h, A, g = best
+            a["held"] = a.get("held", 0) + 1 if s_new < s_des - 1e-3 and s_new <= s0 + 1e-4 else 0
+            if _rec:
+                _held_frames += s_new < s_des - 1e-3
+                _worst = min(_worst, g)
+            a["s"] = s_new
+            placed.append((A, p))
+            done_r.add(r)
+            raw = a["raw"]
+            ph = raw[2]
+            if a["kind"] == "in":
+                at_end = s_new >= a["end"] - 0.05
+                ph = "pick" if (ph == "pick" and s_new >= a["P"].L - 0.05) else ("queue" if at_end and ph in ("queue", "pick") else "out")
+            else:
+                ph = "back"
+            out[r] = (p, h, ph, raw[3], raw[4], a["o"])
+        if _rec:
+            GUARD[_t] = out
+    print("traffic guard: robot-frames held", _held_frames, "closest robot gap", round(_worst, 3), flush=True)
+
+
+def state_at(t):
+    st = _state_raw(t)
+    g = GUARD.get(t)
+    if g:
+        for r, v in g.items():
+            st["robots"][r] = v
+        for z in range(NZ):
+            o = st["picking"][z]
+            if o is not None and not (o["robot"] in st["robots"] and st["robots"][o["robot"]][2] == "pick"
+                                      and st["robots"][o["robot"]][5] is o):
+                st["picking"][z] = None
+    return st
 
 # ------------------------------------------------------------------ stage
 omni.usd.get_context().open_stage(ENV)
@@ -387,6 +620,9 @@ def strip(path, a, b, w, m):
 # AMR travel lanes painted on the floor (cross aisle + zone aisles)
 strip("/World/lanes/cross_out", (min(ZONE_AISLE) - 1, CROSS_OUT), (max(DOCK_X) + 1, CROSS_OUT), 0.07, M["lane"])
 strip("/World/lanes/cross_back", (min(ZONE_AISLE) - 1, CROSS_BACK), (max(DOCK_X) + 1, CROSS_BACK), 0.07, M["lane"])
+if PICKBOTS:
+    strip("/World/lanes/out_e", (min(ZONE_AISLE) - 1, OUT_E), (max(DOCK_X) + 1, OUT_E), 0.07, M["lane"])
+    strip("/World/lanes/back_w", (min(ZONE_AISLE) - 1, BACK_W), (max(DOCK_X) + 1, BACK_W), 0.07, M["lane"])
 for r, x in enumerate(DOCK_X):                                       # charging / dock pads
     strip(f"/World/lanes/dock{r}a", (x - 0.55, DOCK_Y - 0.75), (x + 0.55, DOCK_Y - 0.75), 0.06, M["dock"])
     strip(f"/World/lanes/dock{r}b", (x - 0.55, DOCK_Y + 0.75), (x + 0.55, DOCK_Y + 0.75), 0.06, M["dock"])
@@ -449,7 +685,75 @@ def carton(path, size=CART):
     tp.AddTranslateOp().Set(Gf.Vec3d(0, 0, size[2] / 2))
     tp.AddScaleOp().Set(Gf.Vec3f(size[0] + 0.004, 0.05, 0.006))
     bind(tp.GetPrim(), M["tape"])
+    uwl_labels(path, size)
     return {"prim": x.GetPrim(), "t": t_, "r": r_}
+
+
+# ---- logo labels printed on every parcel (4 sides + top beside the tape) ----
+LABEL_TEX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uwl_label.png")
+
+
+def label_material(name="uwl_label"):
+    if name in _mats:
+        return _mats[name]
+    path = f"/World/Looks/{name}"
+    m = UsdShade.Material.Define(stage, path)
+    s = UsdShade.Shader.Define(stage, path + "/s")       # OmniPBR (MDL): RTX samples its texture reliably
+    s.SetSourceAsset(Sdf.AssetPath("OmniPBR.mdl"), "mdl")
+    s.SetSourceAssetSubIdentifier("OmniPBR", "mdl")
+    s.CreateInput("diffuse_texture", Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath("file://" + os.path.join(os.path.dirname(LABEL_TEX), name + ".png")))
+    s.CreateInput("reflection_roughness_constant", Sdf.ValueTypeNames.Float).Set(0.55)
+    s.CreateInput("metallic_constant", Sdf.ValueTypeNames.Float).Set(0.0)
+    s.CreateOutput("out", Sdf.ValueTypeNames.Token)
+    for o in (m.CreateSurfaceOutput("mdl"), m.CreateVolumeOutput("mdl"), m.CreateDisplacementOutput("mdl")):
+        o.ConnectToSource(s.ConnectableAPI(), "out")
+    _mats[name] = m
+    return m
+
+
+PLAIN = os.environ.get("PLAIN", "1") == "1"      # default: plain research version (PLAIN=0 adds wall labels and banners)
+
+
+def label_quad(path, c, u, v, w, h, tex="uwl_label"):
+    if PLAIN:
+        return
+    c, u, v = (np.asarray(a, float) for a in (c, u, v))
+    n = np.cross(u, v)
+    pts = [c - u * w / 2 - v * h / 2, c + u * w / 2 - v * h / 2, c + u * w / 2 + v * h / 2, c - u * w / 2 + v * h / 2]
+    q = UsdGeom.Mesh.Define(stage, path)
+    q.CreatePointsAttr(Vt.Vec3fArray([Gf.Vec3f(*map(float, p)) for p in pts]))
+    q.CreateFaceVertexCountsAttr([4])
+    q.CreateFaceVertexIndicesAttr([0, 1, 2, 3])
+    q.CreateNormalsAttr(Vt.Vec3fArray([Gf.Vec3f(*map(float, n))] * 4))
+    q.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
+    q.CreateSubdivisionSchemeAttr("none")
+    st = UsdGeom.PrimvarsAPI(q).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
+    st.Set(Vt.Vec2fArray([Gf.Vec2f(0, 0), Gf.Vec2f(1, 0), Gf.Vec2f(1, 1), Gf.Vec2f(0, 1)]))
+    bind(q.GetPrim(), label_material(tex))
+
+
+def uwl_labels(path, size):
+    sx, sy, sz = size
+    e = 0.0015
+
+    def fit(fw, fh):
+        w = 0.86 * fw
+        h = w / 2
+        if h > 0.72 * fh:
+            h = 0.72 * fh
+            w = 2 * h
+        return w, h
+    X, Y, Z = np.eye(3)
+    w, h = fit(sy, sz)
+    label_quad(path + "/uwl_px", X * (sx / 2 + e), Y, Z, w, h)
+    label_quad(path + "/uwl_nx", -X * (sx / 2 + e), -Y, Z, w, h)
+    w, h = fit(sx, sz)
+    label_quad(path + "/uwl_py", Y * (sy / 2 + e), -X, Z, w, h)
+    label_quad(path + "/uwl_ny", -Y * (sy / 2 + e), X, Z, w, h)
+    lo, hi = 0.032, sy / 2 - 0.008                 # top: the strip between the tape and the edge
+    if hi - lo >= 0.03:
+        w = min(0.9 * sx, 2 * (hi - lo))
+        label_quad(path + "/uwl_top", Z * (sz / 2 + e) + Y * (lo + hi) / 2, X, Y, w, w / 2)
 
 
 def show(prim, on):
@@ -482,6 +786,16 @@ robots = []
 for r in range(T["n_robots"]):
     x, tr, rot = reference(f"/World/robot{r}", A_ROBOT, (DOCK_X[r], DOCK_Y, 0.0), -90.0 + YAW_OFF)
     robots.append({"x": x, "t": tr, "r": rot, "items": [carton(f"/World/robot{r}/item{k}") for k in range(3)]})
+
+# banners on the upper walls (inner faces from the probe of full_warehouse.usd)
+_WX0, _WX1, _WY0, _WY1 = -26.33, 5.46, -23.4, 30.6
+_BZ, _BH = 4.5, 2.0
+for k, (c_, u_, w_) in enumerate((
+        ((-20.0, _WY1 - 0.06), (1, 0, 0), 8.0), ((-10.4, _WY1 - 0.06), (1, 0, 0), 8.0), ((-0.8, _WY1 - 0.06), (1, 0, 0), 8.0),
+        ((-20.0, _WY0 + 0.26), (-1, 0, 0), 8.0), ((-10.4, _WY0 + 0.26), (-1, 0, 0), 8.0), ((-0.8, _WY0 + 0.26), (-1, 0, 0), 8.0),
+        ((_WX0 + 0.06, -13.0), (0, 1, 0), 8.0),
+        ((_WX1 - 0.26, -8.0), (0, -1, 0), 8.0), ((_WX1 - 0.26, 15.0), (0, -1, 0), 8.0))):
+    label_quad(f"/World/uwl_banner{k}", (c_[0], c_[1], _BZ), u_, (0, 0, 1), w_, w_ / 4, tex="uwl_banner")
 
 # lights: keep the warehouse's own ceiling lights, add sky and a soft sun through the open roof
 dome = UsdLux.DomeLight.Define(stage, "/World/sky")
@@ -526,6 +840,9 @@ def add_arm(i, base, sup, box):
     ped.AddTranslateOp().Set(Gf.Vec3d(0, 0, -base[2] / 2))
     ped.AddScaleOp().Set(Gf.Vec3f(0.20, 0.20, float(base[2])))
     bind(ped.GetPrim(), M["pedestal"])
+    X_, Y_, Z_ = np.eye(3)                            # UWL logo on all four pedestal faces
+    for k, (n_, u_) in enumerate(((X_, Y_), (-X_, -Y_), (Y_, -X_), (-Y_, X_))):
+        label_quad(f"{root}/uwl_ped{k}", n_ * 0.1015 + Z_ * (-base[2] * 0.45), u_, Z_, 0.18, 0.09)
     plate = UsdGeom.Cylinder.Define(stage, root + "/plate")
     plate.CreateRadiusAttr(0.11)
     plate.CreateHeightAttr(0.012)
@@ -576,6 +893,24 @@ ROBOT_TOP = float(rb.GetMax()[2]) if rb.GetSize()[0] > 0 else 0.35     # in the 
 for r, rbt in enumerate(robots):
     rbt["t"].Set(Gf.Vec3d(DOCK_X[r], DOCK_Y, ROBOT_Z))
 print("robot lift", ROBOT_Z, flush=True)
+# logo labels on both sides and both ends of every AMR base (robot frame)
+_lb = cache.ComputeRelativeBound(stage.GetPrimAtPath("/World/robot0/asset"),
+                                 stage.GetPrimAtPath("/World/robot0")).ComputeAlignedRange()
+_mn, _mx = _lb.GetMin(), _lb.GetMax()
+print("robot local bbox", _mn, _mx, flush=True)
+if _lb.GetSize()[0] > 0:
+    _z0, _z1 = float(_mn[2]), ROBOT_TOP
+    _h = 0.62 * (_z1 - _z0)
+    _zc = (_z0 + _z1) / 2 + 0.02
+    _X, _Y, _Z = np.eye(3)
+    for r in range(len(robots)):
+        b = f"/World/robot{r}"
+        for k, (n_, u_, d_, span) in enumerate((( _Y, -_X, float(_mx[1]), float(_mx[0] - _mn[0])),
+                                                (-_Y, _X, -float(_mn[1]), float(_mx[0] - _mn[0])),
+                                                ( _X, _Y, float(_mx[0]), float(_mx[1] - _mn[1])),
+                                                (-_X, -_Y, -float(_mn[0]), float(_mx[1] - _mn[1])))):
+            h_ = min(_h, 0.4 * span / 2 * 2 / 2)
+            label_quad(f"{b}/uwl_base{k}", n_ * (d_ + 0.004) + _Z * _zc, u_, _Z, 2 * h_, h_)
 PICKERS = []
 TRAY = (0.62, 0.44, 0.017, 0.03)                    # length, width, floor thickness, lip height
 
@@ -585,6 +920,16 @@ def box_geom(path, centre, size, mat):
     c.CreateSizeAttr(1.0)
     c.AddTranslateOp().Set(Gf.Vec3d(*map(float, centre)))
     c.AddScaleOp().Set(Gf.Vec3f(*map(float, size)))
+    bind(c.GetPrim(), mat)
+    return c
+
+
+def cyl_geom(path, centre, radius, height, mat):
+    c = UsdGeom.Cylinder.Define(stage, path)
+    c.CreateRadiusAttr(float(radius))
+    c.CreateHeightAttr(float(height))
+    c.CreateAxisAttr("Z")
+    c.AddTranslateOp().Set(Gf.Vec3d(*map(float, centre)))
     bind(c.GetPrim(), mat)
     return c
 
@@ -604,14 +949,23 @@ def add_pickbot(r):
     root = f"/World/robot{r}/pick"
     xform(root)
     mh = pickm.MAST_TOP - ROBOT_TOP
-    box_geom(root + "/mast", (pickm.MAST_X, 0, ROBOT_TOP + mh / 2), (0.09, 0.09, mh), M["mast"])
+    # round steel column: the torso slews about it on two bearing collars (below), which a square bar could not carry
+    cyl_geom(root + "/mast", (pickm.MAST_X, 0, ROBOT_TOP + mh / 2), 0.045, mh, M["mast"])
     box_geom(root + "/foot", (pickm.MAST_X, 0, ROBOT_TOP + 0.02), (0.26, 0.26, 0.04), M["mast"])
     tx = UsdGeom.Xform.Define(stage, root + "/torso")
     t_op, r_op = tx.AddTranslateOp(), tx.AddRotateZOp()
     box_geom(root + "/torso/body", (0, 0, -0.08), (0.20, 0.30, 0.32), M["torso"])
     box_geom(root + "/torso/band", (0.101, 0, -0.02), (0.004, 0.24, 0.035), M["eye"])
-    box_geom(root + "/torso/head", (0.03, 0, 0.13), (0.12, 0.20, 0.08), M["head"])
-    box_geom(root + "/torso/eyes", (0.091, 0, 0.135), (0.004, 0.15, 0.022), M["eye"])
+    box_geom(root + "/torso/head", (0.015, 0, 0.13), (0.17, 0.20, 0.08), M["head"])
+    box_geom(root + "/torso/eyes", (0.1015, 0, 0.135), (0.004, 0.15, 0.022), M["eye"])
+    # slewing-bearing collars around the column, fixed to the torso (they turn with it) below the body and on the head
+    # (the lower one sits just inside the body's base so it never meets the mast foot when the torso is lowest)
+    for k, zc, hh in (("lo", -0.235, 0.012), ("hi", 0.20, 0.06)):
+        cyl_geom(root + f"/torso/collar_{k}", (0, 0, zc), 0.078, hh, M["plate"])
+        cyl_geom(root + f"/torso/collar_{k}_ring", (0, 0, zc), 0.082, min(hh, 0.012), M["mast"])
+    X_, Y_, Z_ = np.eye(3)                            # UWL logo on the chest (below the light band) and back
+    label_quad(root + "/torso/uwl_front", (0.1015, 0, -0.15), Y_, Z_, 0.18, 0.09)
+    label_quad(root + "/torso/uwl_back", (-0.1015, 0, -0.10), -Y_, Z_, 0.26, 0.13)
     for side in (+1, -1):                            # shoulder blocks carrying the arm bases
         box_geom(root + f"/torso/shoulder{'L' if side > 0 else 'R'}", (0, side * 0.175, -0.035),
                  (0.13, 0.07, 0.13), M["torso"])
@@ -897,10 +1251,167 @@ PICKBOT_T = 6.0                                    # seconds of video per shelf-
 
 def shelf_point(z, k):
     if PICKBOTS:
-        dy = (-0.05, 0.03, -0.02, 0.05)[k % 4]
+        return stack_point(z, 0)                   # real picks come from the stack (stack_point)
     else:
         dy = ((-0.10, 0.05, -0.02, 0.12) if MOCAP else (-0.32, 0.18, 0.38, -0.08))[k % 4]
     return np.array([ZONE_AISLE[z] + RACK_FACE + 0.03, ZONE_PICK_Y[z] + dy, SHELF_Z + CART[2] / 2 + 0.005])
+
+
+# stocked shelves that run down for real. Every zone's pick shelf holds a stack of STACK_N cartons at
+# the pick spot plus two untouched 3-high stacks either side. Each pick shown in the video lifts the TOP carton
+# off the stack; the stack is one carton lower from then on and nothing ever moves in to replace it. Spacing and
+# depth come from a clearance check of the arm links (UR5e links as 5 cm tubes) against every other carton over
+# a whole pick: neighbours 0.70 m away and the stack 0.08 m deeper on the shelf leave >= 2 cm everywhere.
+STACK_N, STACK_DEEP, NB_D, NB_N = 4, 0.0, 0.70, 3
+STOCK_Z = 0.025                                   # cartons stand on the front beam (its top is 2.5 cm above the deck)
+
+
+def stack_point(z, level, dy=0.0):
+    return np.array([ZONE_AISLE[z] + RACK_FACE + 0.03 + STACK_DEEP, ZONE_PICK_Y[z] + dy,
+                     SHELF_Z + STOCK_Z + CART[2] / 2 + 0.005 + level * CART[2]])
+
+
+def _ev_key(o, idx):
+    return (o["robot"], round(o["pick_start"], 4), idx)
+
+
+# every pick the video shows, per zone, in the order the parcels leave the shelf (sim time of the lift)
+_EV = [dict() for _ in range(NZ)]
+if PICKBOTS:
+    for _si, _t, _u in PLAN:
+        _st = state_at(_t)
+        _rate = (SHOTS[_si][3] - SHOTS[_si][2]) * 60.0 / SHOTS[_si][1]
+        for _z in range(NZ):
+            _o = _st["picking"][_z]
+            if _o is None:
+                continue
+            _n = pick_cycles(_o, _rate)
+            if _n == 0:
+                continue
+            _end = _o["pick_end"] if _o["pick_end"] is not None else SHIFT
+            _fr = (_t - _o["pick_start"]) / max(_end - _o["pick_start"], 1e-9)
+            _i = int(min(max(_fr, 0.0) * _n, _n - 1e-6))
+            _EV[_z].setdefault(_ev_key(_o, _i), _o["pick_start"] + (_i + 0.35) / _n * (_end - _o["pick_start"]))
+EV_ORDER = [sorted(E, key=E.get) for E in _EV]
+EV_LIFT = _EV
+print("shown picks per zone:", [len(e) for e in EV_ORDER], flush=True)
+assert all(len(e) <= STACK_N for e in EV_ORDER), "more shown picks than cartons in a stack"
+
+STOCK = []
+for _z in range(NZ):
+    _stk = []
+    for _l in range(STACK_N):
+        _c = carton(f"/World/stock/z{_z}_stack{_l}")
+        _c["t"].Set(Gf.Vec3d(*map(float, stack_point(_z, _l))))
+        _stk.append(_c)
+    for _s in (-1, 1):
+        for _l in range(NB_N):
+            _c = carton(f"/World/stock/z{_z}_nb{'p' if _s > 0 else 'm'}{_l}")
+            _c["t"].Set(Gf.Vec3d(*map(float, stack_point(_z, _l, _s * NB_D))))
+    STOCK.append(_stk)
+
+
+def stack_show(z, t, cur=None, cur_on_shelf=False):
+    """Show zone z's stack at sim time t: cartons whose pick has lifted them are gone for good. cur: the event
+    being animated now (its carton stays on the stack until the arms actually lift it)."""
+    for j, k in enumerate(EV_ORDER[z]):
+        lvl = STACK_N - 1 - j
+        if k == cur:
+            on = cur_on_shelf
+        else:
+            on = EV_LIFT[z][k] > t
+        show(STOCK[z][lvl]["prim"], on)
+
+
+# clear the scene's loose props (pallets, boxes, bottles) out of each pick bay's reach so neither the arms nor the
+# stock pass through them: on the pick shelf from the rack face to 0.75 m deep and 1.1 m up, and the lower-level
+# loads that stick out past the rack face into the elbows' sweep. The rack structure (frames, shelves, signs)
+# stays. Region and lane come from a clearance check of the whole picker against the probed rack meshes.
+_OURS = ("/World/stock", "/World/parcels", "/World/robot", "/World/uwl_banner", "/World/Looks", "/World/sky",
+         "/World/pack", "/World/pal", "/World/picker", "/World/anim", "/World/cam", "/World/sun",
+         "/World/forklift", "/World/lanes")
+_STRUCT = ("RackFrame", "RackShelf", "SignCVer", "Pillar", "Wall", "Floor", "Ceiling", "Beam", "Lamp")
+_hid, _names = 0, []
+_it = iter(Usd.PrimRange(stage.GetPseudoRoot()))
+for _p in _it:
+    _ps = str(_p.GetPath())
+    if _ps.startswith(_OURS):
+        _it.PruneChildren()
+        continue
+    if not (_p.HasAuthoredReferences() or _p.HasAuthoredPayloads() or _p.IsInstance() or _p.IsA(UsdGeom.Gprim)):
+        continue
+    _it.PruneChildren()
+    if any(k in _ps for k in _STRUCT):
+        continue
+    _r = cache.ComputeWorldBound(_p).ComputeAlignedRange()
+    if _r.IsEmpty():
+        continue
+    _lo, _hi = _r.GetMin(), _r.GetMax()
+    if max(_hi[i] - _lo[i] for i in range(3)) > 2.0:
+        continue
+    _cx, _cy = (_lo[0] + _hi[0]) / 2, (_lo[1] + _hi[1]) / 2
+    for _z in range(NZ):
+        _rf = ZONE_AISLE[_z] + RACK_FACE
+        if abs(_cy - ZONE_PICK_Y[_z]) >= 1.25:
+            continue
+        _up = _rf - 0.10 < _cx < _rf + 0.75 and SHELF_Z - 0.06 < _lo[2] < SHELF_Z + 1.10
+        _low = _lo[0] < _rf + 0.10 and 0.45 < _hi[2] < SHELF_Z and _hi[0] > _rf - 0.6
+        if _up or _low:
+            UsdGeom.Imageable(_p).MakeInvisible()
+            _hid += 1
+            _names.append(_ps)
+            break
+print("pick-bay props cleared:", _hid, _names[:60], flush=True)
+
+# the floor along every route the robots actually drive (every frame of every shot, after the traffic
+# guard, plus the docks) is cleared of loose props, so no robot or folded arm passes through a pallet, cone or box.
+# Anything too big to be a loose prop that still lies in the way is reported.
+_OCC = set()
+if PICKBOTS:
+    def _occ_add(p, h):
+        for q in _shape(p, h):
+            _OCC.add((int(math.floor(q[0] / 0.1)), int(math.floor(q[1] / 0.1))))
+    for _t, _g in GUARD.items():
+        _st = _state_raw(_t)
+        for _r in range(T["n_robots"]):
+            if _r in _g:
+                _occ_add(_g[_r][0], _g[_r][1])
+            elif _r in _st["robots"]:
+                _occ_add(_st["robots"][_r][0], _st["robots"][_r][1])
+            else:
+                _occ_add((DOCK_X[_r], DOCK_Y), -math.pi / 2)
+_hid2, _names2, _big = 0, [], []
+_it = iter(Usd.PrimRange(stage.GetPseudoRoot()))
+for _p in (_it if _OCC else []):
+    _ps = str(_p.GetPath())
+    if _ps.startswith(_OURS):
+        _it.PruneChildren()
+        continue
+    if not (_p.HasAuthoredReferences() or _p.HasAuthoredPayloads() or _p.IsInstance() or _p.IsA(UsdGeom.Gprim)):
+        continue
+    _it.PruneChildren()
+    if any(k in _ps for k in ("Wall", "Floor", "Ceiling", "Lamp")):
+        continue
+    _r = cache.ComputeWorldBound(_p).ComputeAlignedRange()
+    if _r.IsEmpty():
+        continue
+    _lo, _hi = _r.GetMin(), _r.GetMax()
+    if _hi[2] < 0.03 or _lo[2] > 2.1:
+        continue
+    _hit = any((i, j) in _OCC for i in range(int(math.floor((_lo[0] - 0.15) / 0.1)), int(math.floor((_hi[0] + 0.15) / 0.1)) + 1)
+               for j in range(int(math.floor((_lo[1] - 0.15) / 0.1)), int(math.floor((_hi[1] + 0.15) / 0.1)) + 1))
+    if not _hit:
+        continue
+    if max(_hi[i] - _lo[i] for i in range(3)) > 2.0 or any(k in _ps for k in _STRUCT):
+        _big.append(_ps)
+        continue
+    if UsdGeom.Imageable(_p).ComputeVisibility() == UsdGeom.Tokens.invisible:
+        continue
+    UsdGeom.Imageable(_p).MakeInvisible()
+    _hid2 += 1
+    _names2.append(_ps)
+print("route props cleared:", _hid2, _names2[:80], flush=True)
+print("ROUTE CHECK large objects in a robot route:", _big[:40], flush=True)
 
 
 PACK_T = 4.6                                       # seconds per packing cycle
@@ -1015,39 +1526,42 @@ def pose_pickbot(r, d):
 
 def animate_pickbots(f, st, rate, items):
     """Every robot's picking module: the robot being picked at each zone runs shelf-to-tray picks, the others
-    travel in the park pose. Fills items (robot -> parcels on its tray)."""
+    travel in the park pose. Fills items (robot -> parcels on its tray). Each shown pick lifts the top carton
+    of the zone's stack (see STOCK); the hand carton stands in for it only while it is in the arms."""
     busy = {}
+    t_now = PLAN[f][1]
     for z in range(NZ):
         o = st["picking"][z]
         pc = HAND[z]
         show(pc["prim"], False)
         if o is None:
+            stack_show(z, t_now)
             continue
         r = o["robot"]
         pos, heading = st["robots"][r][:2]
         n = pick_cycles(o, rate)
         end = o["pick_end"] if o["pick_end"] is not None else SHIFT
-        frac = (PLAN[f][1] - o["pick_start"]) / max(end - o["pick_start"], 1e-9)
+        frac = (t_now - o["pick_start"]) / max(end - o["pick_start"], 1e-9)
         if n == 0:
             items[r] = 1 if frac > 0.5 else 0
+            stack_show(z, t_now)
             continue
         c = min(max(frac, 0.0) * n, n - 1e-6)
         idx = int(c)
         slot = SLOTS[min(idx, 2)]
-        key = (z, idx % 4, min(idx, 2))
+        ek = _ev_key(o, idx)
+        j = EV_ORDER[z].index(ek) if ek in EV_ORDER[z] else 0
+        lvl = STACK_N - 1 - j
+        key = (z, lvl, min(idx, 2))
         if key not in PICKS:
-            A = shelf_point(z, idx)
+            A = stack_point(z, lvl)
             PICKS[key] = pickm.Pick(to_robot(pos, heading, A), (slot[0], slot[1], ITEM_Z + slot[2] + 0.004))
         pk = PICKS[key]
         d = pk.at(c - idx)
         busy[r] = d
         items[r] = min(idx + (1 if d["parcel"] == "placed" else 0), 3)
-        if d["parcel"] == "shelf":
-            A = shelf_point(z, idx)
-            pc["t"].Set(Gf.Vec3d(*map(float, A)))
-            pc["r"].Set(0.0)
-            show(pc["prim"], True)
-        elif d["parcel"] == "held":
+        stack_show(z, t_now, cur=ek, cur_on_shelf=d["parcel"] == "shelf")
+        if d["parcel"] == "held":
             T = robot_tf(pos, heading) @ pickm.torso_pose(d["psi"], d["h"])
             p = (T @ np.append(d["c"], 1.0))[:3]
             pc["t"].Set(Gf.Vec3d(*map(float, p)))

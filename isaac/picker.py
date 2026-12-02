@@ -16,7 +16,7 @@ import numpy as np
 import arm as armk
 
 MAST_X = -0.62                  # mast on the rear deck, behind the tray (robot frame)
-MAST_TOP = 1.80
+MAST_TOP = 1.95                  # tall enough to pick from the top of a 4-high stack
 SHOULDER_Y = 0.21               # arm bases either side of the torso
 H_MIN, H_PARK = 0.42, 0.90      # lowest shoulder height (torso clears the deck) and travel height
 PSI_PARK = -math.pi / 2         # travels facing its right side (the rack), elbows spread along the robot
